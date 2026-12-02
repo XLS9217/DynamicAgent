@@ -137,6 +137,7 @@ class AgentRunner:
             ),
             invoked=True,
             finished=finished,
+            cached_input_tokens=getattr(invoke_response, "cached_input_tokens", None),
         ))
 
         if invoke_response.tool_calls:

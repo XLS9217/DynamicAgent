@@ -181,6 +181,9 @@ class DynamicAgentClient:
             invocation.completion_tokens = chunk.completion_tokens
             invocation.total_tokens = chunk.total_tokens
 
+        if chunk.cached_input_tokens is not None:
+            invocation.cached_input_tokens = chunk.cached_input_tokens
+
         if chunk.invoked:
             self._active_invocations.pop(runner_id, None)
             invocation.finished = chunk.finished

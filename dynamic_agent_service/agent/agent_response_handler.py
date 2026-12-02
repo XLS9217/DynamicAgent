@@ -89,11 +89,10 @@ class AgentResponseHandler:
                 } if result.tool_calls else None,
                 prompt_tokens=result.prompt_tokens,
                 completion_tokens=result.completion_tokens,
-                usage_detail={
-                    "prompt_tokens": result.prompt_tokens,
-                    "completion_tokens": result.completion_tokens,
-                    "total_tokens": result.total_tokens,
-                },
+                usage_detail=result.model_dump(
+                    include={"prompt_tokens", "completion_tokens", "total_tokens", "cached_input_tokens"},
+                    exclude_none=True,
+                ),
             )
         return result
 
@@ -119,6 +118,7 @@ class AgentResponseHandler:
         prompt_tokens = 0
         completion_tokens = 0
         total_tokens = 0
+        cached_input_tokens = None
 
         async with aclosing(self.openai_adapter.async_stream_response(
             messages,
@@ -137,10 +137,15 @@ class AgentResponseHandler:
                     prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
                     completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
                     total_tokens = int(getattr(usage, "total_tokens", 0) or 0)
+                    details = getattr(usage, "prompt_tokens_details", None)
+                    reported_cache = getattr(details, "cached_tokens", None)
+                    if type(reported_cache) is int and reported_cache >= 0:
+                        cached_input_tokens = reported_cache
                     if stream_callback:
                         await stream_callback(AgentResponseChunk(
                             type="agent_chunk",
                             text="",
+                            cached_input_tokens=cached_input_tokens,
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
                             total_tokens=total_tokens,
@@ -198,6 +203,7 @@ class AgentResponseHandler:
         return AgentInvokeResult(
             full_text=full_response,
             tool_calls=tool_calls,
+            cached_input_tokens=cached_input_tokens,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,

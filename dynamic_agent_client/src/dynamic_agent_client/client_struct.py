@@ -16,6 +16,7 @@ class AgentResponseChunk(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    cached_input_tokens: int | None = Field(default=None, ge=0)
     runner_id: str | None = None
     runner_name: str | None = None
     parent_runner_id: str | None = None
@@ -45,6 +46,8 @@ class AgentInvocationEvent(BaseModel):
     prompt_tokens: int | None = Field(default=None, ge=0)
     completion_tokens: int | None = Field(default=None, ge=0)
     total_tokens: int | None = Field(default=None, ge=0)
+    # Provider-reported portion of the prompt served from cache.
+    cached_input_tokens: int | None = Field(default=None, ge=0)
 
 
 class ToolExecutionEvent(BaseModel):

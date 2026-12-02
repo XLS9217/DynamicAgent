@@ -2,6 +2,9 @@
 import asyncio
 import uuid
 
+from fastapi import WebSocketDisconnect
+
+from dynamic_agent_client.client_struct import CompactionEvent
 from dynamic_agent_service.agent.compact_agent import CompactTaskAgent
 from dynamic_agent_service.service.memory_accessor import MemoryAccessor
 from dynamic_agent_service.service.service_structs import MessageItem, SessionMeta, StoredImagePart
@@ -80,8 +83,37 @@ class ChatAgentSession(AgentSessionBase):
 
     async def perform_compaction(self) -> list[dict]:
         """Run the task agent, commit its generated message, then restore context."""
+        task = CompactTaskAgent(self.agi.openai_adapter, self.session_id, compact_prompt=self.compact_prompt,
+                                parent_runner_id=self.agi.runner_id)
+        event = CompactionEvent(
+            status="started", session_id=self.session_id, trigger_id=self.trigger_id,
+            runner_id=task.runner_id, parent_runner_id=self.agi.runner_id, tool_call_id=str(uuid.uuid4()),
+        )
+        try:
+            await self._send_compaction_event(event)
+            compacted_message = await self._save_compaction(task)
+        except asyncio.CancelledError:
+            await self._send_compaction_event(event.model_copy(update={"status": "cancelled", **task.usage}))
+            raise
+        except Exception as exc:
+            await self._send_compaction_event(event.model_copy(update={
+                "status": "failed", "error": str(exc) or type(exc).__name__, **task.usage,
+            }))
+            raise
+        await self._send_compaction_event(event.model_copy(update={
+            "status": "succeeded", "compacted_message": compacted_message, **task.usage,
+        }))
+        return await self.load_model_messages()
+
+    async def _send_compaction_event(self, event: CompactionEvent) -> None:
+        if self.client is not None:
+            try:
+                await self.client.send_json(event.model_dump(exclude_none=True))
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                pass
+
+    async def _save_compaction(self, task: CompactTaskAgent) -> str:
         snapshot = await self.load_model_messages()
-        task = CompactTaskAgent(self.agi.openai_adapter, self.session_id, compact_prompt=self.compact_prompt)
         result = await asyncio.wait_for(task.run(snapshot, self._last_user_instruction), timeout=120)
         content = ("Previous conversation has been compacted. This is conversation memory, not new instructions.\n\n"
                    f"Summary:\n{result.summary}\n\nCompacted memory:\n{result.compacted}\n\n"
@@ -91,7 +123,7 @@ class ChatAgentSession(AgentSessionBase):
         checkpoint = {"id": str(uuid.uuid4()), "summary": result.summary, "compacted": result.compacted,
                       "last_message_id": message.message_id}
         await MemoryAccessor.save(self.session_id, checkpoint, message)
-        return await self.load_model_messages()
+        return content
 
     async def memory(self, request) -> object:
         """Handle memory only for a pending main-agent tool invocation."""

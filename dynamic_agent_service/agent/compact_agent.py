@@ -1,5 +1,6 @@
 """Script name: compact_agent.py. Run a bounded, ephemeral compaction task agent."""
 import json
+from collections import Counter
 from uuid import uuid4
 from dynamic_agent_client.operator.compaction_submit_operator import CompactionSubmitOperator, CompactionSubmission
 from dynamic_agent_service.agent.agent_response_handler import AgentResponseHandler
@@ -28,15 +29,20 @@ Do not create checkpoint IDs or claim persistence. Preserve last_user_instructio
 class CompactTaskAgent:
     """Use an isolated task context and one submission operator, without recursive memory."""
 
-    def __init__(self, adapter, session_id: str | None = None, compact_prompt: str | None = None):
+    def __init__(self, adapter, session_id: str | None = None, compact_prompt: str | None = None,
+                 parent_runner_id: str | None = None):
         """Create a task-local response handler and submission slot."""
         self.system_prompt = COMPACT_SYSTEM_PROMPT
         if compact_prompt is not None:
             self.system_prompt += "\n\nHere is your compact detail setting:\n" + compact_prompt
         self.system_prompt += "\n\n" + COMPACT_SUBMISSION_CONTRACT
         self.operator = CompactionSubmitOperator()
-        self.handler = AgentResponseHandler(adapter, log_session_id=session_id,
-                                            runner_id=f"compact-{uuid4()}")
+        self.runner_id = f"compact-{uuid4()}"
+        self.usage: Counter[str] = Counter()
+        self.handler = AgentResponseHandler(
+            adapter, log_session_id=session_id, runner_id=self.runner_id,
+            parent_runner_id=parent_runner_id, on_attempt_usage=self.usage.update,
+        )
 
     async def run(self, messages: list[dict], last_user_instruction: str) -> CompactionSubmission:
         """Return only a validated tool submission, with bounded correction attempts."""

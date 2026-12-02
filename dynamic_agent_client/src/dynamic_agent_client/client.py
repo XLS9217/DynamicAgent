@@ -15,6 +15,7 @@ from .client_struct import (
     AgentInvocationEvent,
     AgentResponseChunk,
     AgentToolCallMessage,
+    CompactionEvent,
     ToolExecutionEvent,
     service_to_client_message_adapter,
 )
@@ -34,6 +35,7 @@ class DynamicAgentClient:
 
         self._on_chunk: Callable[[AgentResponseChunk], None] | None = None
         self._on_event: Callable[[AgentEvent], None] | None = None
+        self._on_compact: Callable[[CompactionEvent], None] | None = None
         self._accumulated_text = ""
         self._active_invocations: dict[str, AgentInvocationEvent] = {}
         self._trigger_id: str | None = None
@@ -94,6 +96,14 @@ class DynamicAgentClient:
                             result=service_message.text,
                             trigger_id=service_message.trigger_id,
                         )
+                elif isinstance(service_message, CompactionEvent):
+                    if service_message.session_id == self.session_id:
+                        self._emit_event(service_message)
+                        if self._on_compact:
+                            try:
+                                self._on_compact(service_message)
+                            except Exception as exc:
+                                print(f"[compaction] WARNING: callback failed: {exc}")
                 elif isinstance(service_message, AgentToolCallMessage):
                     task = asyncio.create_task(self._handle_tool_call(service_message))
                     self._tool_tasks.add(task)
@@ -283,6 +293,8 @@ class DynamicAgentClient:
         on_chunk: Callable[[AgentResponseChunk], None] = None,
         on_event: Callable[[AgentEvent], None] = None,
         images: list[str | Path] | None = None,
+        *,
+        on_compact: Callable[[CompactionEvent], None] | None = None,
     ):
         """Run a text or image turn and return its full or stopped response."""
         if self._trigger_future is not None and not self._trigger_future.done():
@@ -299,6 +311,7 @@ class DynamicAgentClient:
         self._trigger_future = future
         self._on_chunk = on_chunk
         self._on_event = on_event
+        self._on_compact = on_compact
         self._accumulated_text = ""
         self._active_invocations.clear()
         for operator in self._operators:

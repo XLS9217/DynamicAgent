@@ -65,8 +65,27 @@ class ToolExecutionEvent(BaseModel):
     error: str | None = None
 
 
+class CompactionEvent(BaseModel):
+    """One update for a server-side chat compaction, correlated by tool_call_id."""
+
+    type: Literal["compaction"] = "compaction"
+    session_id: str
+    trigger_id: str
+    runner_id: str
+    parent_runner_id: str
+    tool_call_id: str
+    status: Literal["started", "succeeded", "failed", "cancelled"]
+    # Exact user-role memory message committed at the new context boundary.
+    compacted_message: str | None = None
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    completion_tokens: int | None = Field(default=None, ge=0)
+    total_tokens: int | None = Field(default=None, ge=0)
+    cached_input_tokens: int | None = Field(default=None, ge=0)
+    error: str | None = None
+
+
 AgentEvent = Annotated[
-    AgentInvocationEvent | ToolExecutionEvent,
+    AgentInvocationEvent | ToolExecutionEvent | CompactionEvent,
     Field(discriminator="type"),
 ]
 
@@ -84,7 +103,7 @@ class AgentToolCallMessage(BaseModel):
 
 
 ServiceToClientMessage = Annotated[
-    AgentResponseChunk | AgentToolCallMessage,
+    AgentResponseChunk | AgentToolCallMessage | CompactionEvent,
     Field(discriminator="type"),
 ]
 

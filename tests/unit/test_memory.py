@@ -175,11 +175,15 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_compaction_failure_does_not_save(self):
         """Keep original persistence when the compact task fails."""
         session=ChatAgentSession('test')
-        session.agi=SimpleNamespace(openai_adapter=object())
+        session.agi = SimpleNamespace(openai_adapter=object(), runner_id="main-runner")
+        session.trigger_id = "turn"
         session.load_model_messages=AsyncMock(return_value=[{'role':'user','content':'work'}])
-        with patch('dynamic_agent_service.service.session_management.chat_agent_session.CompactTaskAgent') as task, patch.object(MemoryAccessor,'save',AsyncMock()) as save:
-            task.return_value.run=AsyncMock(side_effect=ValueError('invalid submission'))
-            with self.assertRaises(ValueError):await session.perform_compaction()
+        with (
+            patch('dynamic_agent_service.agent.compact_agent.CompactTaskAgent.run', side_effect=ValueError('invalid submission')),
+            patch.object(MemoryAccessor, 'save', AsyncMock()) as save,
+        ):
+            with self.assertRaises(ValueError):
+                await session.perform_compaction()
             save.assert_not_awaited()
 
     async def test_check_is_scoped(self):

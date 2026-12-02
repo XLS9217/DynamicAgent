@@ -51,12 +51,14 @@ class AgentResponseHandler:
         log_session_id: str | None = None,
         runner_id: str = "main",
         parent_runner_id: str | None = None,
+        on_attempt_usage: Callable[[dict[str, int]], None] | None = None,
     ):
         self.openai_adapter = openai_adapter
         self.parallel_tool_calls = parallel_tool_calls
         self.log_session_id = log_session_id
         self.runner_id = runner_id
         self.parent_runner_id = parent_runner_id
+        self.on_attempt_usage = on_attempt_usage
 
     async def _invoke_once(
         self,
@@ -64,8 +66,9 @@ class AgentResponseHandler:
         tools: list | None,
         stream_callback: Callable | None,
     ) -> AgentInvokeResult:
+        observed_usage: dict[str, int] = {}
         try:
-            result = await self._stream_response_flow(messages, tools, stream_callback)
+            result = await self._stream_response_flow(messages, tools, stream_callback, observed_usage)
         except BaseException as exc:
             if self.log_session_id is not None:
                 await LogInterface.append_invoke_log(
@@ -73,9 +76,13 @@ class AgentResponseHandler:
                     runner_id=self.runner_id,
                     parent_runner_id=self.parent_runner_id,
                     messages=messages,
+                    usage_detail=observed_usage or None,
                     error={**LogInterface.error(exc), "stream_progress": getattr(self, "_stream_progress", {})},
                 )
             raise
+        finally:
+            if self.on_attempt_usage is not None:
+                self.on_attempt_usage(observed_usage)
 
         if self.log_session_id is not None:
             await LogInterface.append_invoke_log(
@@ -99,8 +106,9 @@ class AgentResponseHandler:
     async def _stream_response_flow(
             self,
             messages: list,
-            tools: list = None,
-            stream_callback: Callable[[str], None] | None = None
+            tools: list | None,
+            stream_callback: Callable | None,
+            observed_usage: dict[str, int],
     ) -> AgentInvokeResult:
         """
         Handle streaming response flow.
@@ -115,11 +123,6 @@ class AgentResponseHandler:
         self._stream_progress = {"phase": "waiting", "chunks": 0, "text_chars": 0, "tool_argument_chars": 0}
         full_response = ""
         tool_calls_dict = {}
-        prompt_tokens = 0
-        completion_tokens = 0
-        total_tokens = 0
-        cached_input_tokens = None
-
         async with aclosing(self.openai_adapter.async_stream_response(
             messages,
             tools=tools,
@@ -134,21 +137,20 @@ class AgentResponseHandler:
 
                 usage = getattr(chunk, "usage", None)
                 if usage is not None:
-                    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-                    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-                    total_tokens = int(getattr(usage, "total_tokens", 0) or 0)
+                    # Provider usage frames contain cumulative counts for this request.
+                    for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                        count = getattr(usage, name, None)
+                        if type(count) is int and count >= 0:
+                            observed_usage[name] = count
                     details = getattr(usage, "prompt_tokens_details", None)
                     reported_cache = getattr(details, "cached_tokens", None)
                     if type(reported_cache) is int and reported_cache >= 0:
-                        cached_input_tokens = reported_cache
+                        observed_usage["cached_input_tokens"] = reported_cache
                     if stream_callback:
                         await stream_callback(AgentResponseChunk(
                             type="agent_chunk",
                             text="",
-                            cached_input_tokens=cached_input_tokens,
-                            prompt_tokens=prompt_tokens,
-                            completion_tokens=completion_tokens,
-                            total_tokens=total_tokens,
+                            **observed_usage,
                         ))
 
                 if hasattr(chunk, 'choices') and len(chunk.choices) > 0:
@@ -203,10 +205,7 @@ class AgentResponseHandler:
         return AgentInvokeResult(
             full_text=full_response,
             tool_calls=tool_calls,
-            cached_input_tokens=cached_input_tokens,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
+            **observed_usage,
         )
 
     async def invoke(

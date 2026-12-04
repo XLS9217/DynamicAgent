@@ -59,8 +59,7 @@ Response:
 
 ### `POST /trigger`
 
-Starts one text-only agent turn. The HTTP response acknowledges acceptance;
-assistant output is streamed on the session WebSocket.
+Submit a text message. An idle session starts a turn. A busy chat queues the text in memory. A busy task rejects new input with HTTP 409. The HTTP receipt identifies the selected turn. Assistant output streams on the session WebSocket.
 
 ```json
 {
@@ -73,10 +72,10 @@ assistant output is streamed on the session WebSocket.
 Response:
 
 ```json
-{ "status": "accepted", "trigger_id": "turn-001" }
+{ "success": true, "trigger_id": "turn-001" }
 ```
 
-Only one turn may be active for a session. A second active turn returns `409`.
+For an accepted chat follow-up, the receipt contains the active turn ID. The SDK maps an HTTP rejection to `TriggerResult(success=False, trigger_id=None)`. Callers can omit the request's `trigger_id` or supply a fresh ID per submission. Reusing an ID with the same text replays its receipt while that turn is still the most recent one.
 
 ### `POST /trigger_media`
 

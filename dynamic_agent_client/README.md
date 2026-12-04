@@ -36,7 +36,7 @@ from dynamic_agent_client import ...
 ## Sessions
 
 Chat sessions write conversation messages to PostgreSQL and cache them in Redis.
-Task sessions keep temporary history only in Redis. Both retain invocation logs.
+Task sessions keep messages in process memory and temporary image bytes in Redis. Both retain invocation logs.
 
 ```python
 from dynamic_agent_client import DynamicAgentChatClient, DynamicAgentTaskClient
@@ -91,9 +91,14 @@ class WeatherOperator(AgentOperator):
 
 await DynamicAgentTaskClient.connect("http://localhost:7777")
 client = await DynamicAgentTaskClient.create("You are a concise assistant.")
-await client.add_operator(WeatherOperator())
+weather = WeatherOperator()
+await client.add_operator(weather)
 
-answer = await client.trigger("What is the weather in Shanghai?")
+def on_complete(reply: str) -> None:
+    print(reply)
+
+client.on_complete = on_complete
+result = await client.trigger("What is the weather in Shanghai?")
 ```
 
 ## Subscribing to agent output
@@ -120,7 +125,7 @@ from dynamic_agent_client import (
 
 
 def handle_chunk(chunk: AgentResponseChunk) -> None:
-    if chunk.text and chunk.parent_runner_id is None:
+    if chunk.text and not chunk.finished and chunk.parent_runner_id is None:
         print(chunk.text, end="", flush=True)
 
 
@@ -131,17 +136,15 @@ def handle_event(event: AgentEvent) -> None:
         print(event.name, event.status)
 
 
-answer = await client.trigger(
-    "What is the weather in Shanghai?",
-    on_chunk=handle_chunk,
-    on_event=handle_event,
-)
+client.on_chunk = handle_chunk
+client.on_event = handle_event
+result = await client.trigger("What is the weather in Shanghai?")
 ```
 
 `@agent_tool` requires an `async def` method and builds the function schema from its signature and docstring. Use nonblocking I/O so streaming and cancellation remain responsive.
 Use `count_limit=N` to limit a tool to `N` executions per trigger. When the limit
 is exceeded, the tool returns a clear limit-reached message and the underlying
-method is not called. Counters reset at the start of the next `client.trigger(...)`.
+method is not called. Counters reset for the next turn. A follow-up accepted by a running chat belongs to its current turn.
 
 Tool execution is observed through `on_event` using the same subscription as
 model invocations.

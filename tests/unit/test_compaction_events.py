@@ -49,7 +49,7 @@ class CompactionEventTests(unittest.IsolatedAsyncioTestCase):
         session = ChatAgentSession("test", soft_limit_count=250, hard_limit_count=300)
         self.addCleanup(LogInterface.release_session, session.session_id)
         history = [MessageItem.from_text("user", "past context " * 220)]
-        session.read_context = AsyncMock(side_effect=lambda: list(history))
+        session.read_model_context = AsyncMock(side_effect=lambda: [item.public_message() for item in history])
 
         async def append(role, item):
             history.append(item)

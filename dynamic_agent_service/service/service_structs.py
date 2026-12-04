@@ -64,7 +64,7 @@ class TriggerSubagentRequest(BaseModel):
 # ===== Redis-backed session state =====
 # Keys:
 #   chat:{session_id}:meta      -> SessionMeta (JSON)
-#   chat:{session_id}:messages  -> Redis list of MessageItem (JSON)
+#   chat:{session_id}:messages  -> Redis list of model-ready messages (JSON)
 
 class SessionMeta(BaseModel):
     """Core metadata stored at chat:{session_id}:meta."""
@@ -113,7 +113,7 @@ MessagePart = Annotated[TextPart | StoredImagePart | CachedImagePart, Field(disc
 
 
 class MessageItem(BaseModel):
-    """Store one versioned conversation message in PostgreSQL and Redis."""
+    """Store one versioned conversation message in PostgreSQL."""
 
     version: Literal[1] = 1
     role: Literal["system", "user", "assistant", "tool"]

@@ -1,5 +1,7 @@
 """Durable chat sessions and conversation memory."""
 import asyncio
+from collections import deque
+import json
 import uuid
 
 from fastapi import WebSocketDisconnect
@@ -27,6 +29,7 @@ class ChatAgentSession(AgentSessionBase):
         self.soft_limit_count = soft_limit_count
         self.hard_limit_count = hard_limit_count
         self.compact_prompt = compact_prompt
+        self._pending_follow_ups: deque[MessageItem] = deque()
         self._compact_pending = False
         self._last_user_instruction = ""
 
@@ -44,6 +47,27 @@ class ChatAgentSession(AgentSessionBase):
     async def read_context(self) -> list[MessageItem]:
         """Load durable chat context from the last compaction boundary."""
         return await SessionAccessor.load_context(self.session_id)
+
+    async def read_model_context(self) -> list[dict]:
+        """Read the model-ready cache starting at the newest checkpoint."""
+        return await SessionAccessor.load_model_context(self.session_id)
+
+    def accept_follow_up(self, text: str) -> None:
+        """Hold text in the live chat until it can be added to model history."""
+        item = MessageItem.from_text("user", text)
+        self._pending_follow_ups.append(item)
+        self.agi._runner.pending_input_bytes += len(json.dumps(item.public_message(), ensure_ascii=False).encode("utf-8"))
+
+    async def take_follow_ups(self) -> list[dict]:
+        """Append queued user messages to ordinary chat history in arrival order."""
+        messages = []
+        while self._pending_follow_ups:
+            item = self._pending_follow_ups.popleft()
+            await self.append_message("user", item)
+            message = item.public_message()
+            self._last_user_instruction = message["content"]
+            messages.append(message)
+        return messages
 
     async def expire_cache(self) -> None:
         """Release cached messages while retaining chat metadata and media."""
@@ -63,6 +87,7 @@ class ChatAgentSession(AgentSessionBase):
         """Attach memory and compaction hooks to the main chat runner."""
         await super().agent_setup()
         runner = self.agi._runner
+        runner.take_follow_ups = self.take_follow_ups
         runner.after_tools = self.compacted_context
         runner.on_compact = self.perform_compaction
         runner.soft_limit_count = self.soft_limit_count

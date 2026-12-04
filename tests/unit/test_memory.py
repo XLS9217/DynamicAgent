@@ -102,7 +102,7 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
                   MessageItem.from_model({'role':'assistant','tool_calls':[{'id':'c','function':{'name':'MemoryOperator_compact','arguments':'{}'}}]}),
                   MessageItem.from_text('user','new')]
         for i,m in enumerate(messages):m.message_id=str(i)
-        with patch.object(SessionAccessor,'load_context',AsyncMock(return_value=messages[1:])):
+        with patch.object(SessionAccessor,'load_model_context',AsyncMock(return_value=[m.public_message() for m in messages[1:]])):
             restored=await session.load_model_messages()
         self.assertEqual(restored[0]['tool_calls'][0]['id'],'c')
         self.assertEqual(restored[1]['role'],'tool')

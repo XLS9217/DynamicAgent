@@ -10,8 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from dotenv import load_dotenv
 
-from dynamic_agent_client import DynamicAgentClient
+from dynamic_agent_client import DynamicAgentChatClient
 from dynamic_agent_client.service_handler import ServiceHandler
+from tests.test_util.smoke_turns import SmokeTurns
 
 
 async def main() -> None:
@@ -24,14 +25,15 @@ async def main() -> None:
         )
 
     client = None
-    await DynamicAgentClient.connect(f"http://localhost:{os.getenv('PORT', '7777')}")
+    await DynamicAgentChatClient.connect(f"http://localhost:{os.getenv('PORT', '7777')}")
     try:
-        client = await DynamicAgentClient.create(
+        client = await DynamicAgentChatClient.create(
             setting="Describe supplied images accurately and answer in English.",
             session_id="smoke-image-" + uuid4().hex[:8],
         )
+        turns = SmokeTurns(client)
         first = await asyncio.wait_for(
-            client.trigger(
+            turns.run(
                 "What is in this image? Describe the subject, action, and visual effect.",
                 images=[image_path],
             ),
@@ -43,7 +45,7 @@ async def main() -> None:
         assert any(word in description for word in ("fire", "flame", "aura", "glow")), first
 
         follow_up = await asyncio.wait_for(
-            client.trigger("What color was the prominent effect around the subject?"),
+            turns.run("What color was the prominent effect around the subject?"),
             120,
         )
         print(f"history response: {follow_up}", flush=True)
@@ -54,7 +56,7 @@ async def main() -> None:
             if client is not None:
                 session_id = client.session_id
                 await client.close()
-                await DynamicAgentClient.delete_session(session_id)
+                await DynamicAgentChatClient.delete_session(session_id)
         finally:
             await ServiceHandler.stop()
 

@@ -5,6 +5,7 @@ from .client_struct import (
     AgentInvocationEvent,
     AgentResponseChunk,
     CompactionEvent,
+    TriggerResult,
     ToolExecutionEvent,
 )
 from .operator.agent_operator_base import AgentOperator, agent_tool, description, flow
@@ -19,6 +20,7 @@ __all__ = [
     "AgentInvocationEvent",
     "AgentResponseChunk",
     "CompactionEvent",
+    "TriggerResult",
     "ToolExecutionEvent",
     "AgentOperator",
     "SubagentOperator",

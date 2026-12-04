@@ -28,6 +28,8 @@ class SessionManager:
                 return existing
             session = TaskAgentSession(setting=request.setting, reconnect_keep=request.reconnect_keep)
         else:
+            if existing is not None and existing._trigger_open:
+                raise ValueError("Chat session already has an active turn")
             stored_meta = await SessionAccessor.load_meta(request.session_id) if request.session_id else None
             previous = stored_meta or existing
             compact_prompt = request.compact_prompt

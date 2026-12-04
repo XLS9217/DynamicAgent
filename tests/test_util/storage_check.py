@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from dynamic_agent_service.external_service.pg_instance import PgInstance
 from dynamic_agent_service.external_service.redis_instance import RedisInstance
 from dynamic_agent_service.service.service_structs import MessageItem
+from dynamic_agent_service.service.media_storage import MediaStorage
 
 
 __all__ = [
@@ -37,7 +38,7 @@ class SessionStorageSnapshot:
 
     session_id: str
     postgres_messages: list[MessageItem]
-    redis_messages: list[MessageItem]
+    redis_messages: list[dict]
     redis_ttl: int
 
     @property
@@ -84,7 +85,7 @@ async def get_postgres_session_messages(session_id: str) -> list[MessageItem]:
             SELECT content
             FROM session_message
             WHERE session_id = $1
-            ORDER BY create_at
+            ORDER BY sequence_no
             """,
             session_id,
         )
@@ -96,11 +97,11 @@ async def get_postgres_session_messages(session_id: str) -> list[MessageItem]:
     ]
 
 
-async def get_redis_session_messages(session_id: str) -> list[MessageItem]:
+async def get_redis_session_messages(session_id: str) -> list[dict]:
     """Read a session's live message list directly from Redis."""
     redis = RedisInstance.get_client()
     values = await redis.lrange(session_messages_key(session_id), 0, -1)
-    return [MessageItem.model_validate_json(value) for value in values]
+    return [json.loads(value) for value in values]
 
 
 async def get_session_storage(session_id: str) -> SessionStorageSnapshot:
@@ -150,11 +151,12 @@ async def assert_session_persisted(
     """Assert that durable and Redis message lists exist and match."""
     snapshot = await get_session_storage(session_id)
     postgres = _message_dicts(snapshot.postgres_messages)
-    redis = _message_dicts(snapshot.redis_messages)
+    redis = snapshot.redis_messages
 
     assert postgres, f"session {session_id!r} has no PostgreSQL messages"
     assert redis, f"session {session_id!r} has no Redis messages"
-    assert postgres == redis, (
+    model_messages = [await MediaStorage.materialize(item) for item in snapshot.postgres_messages]
+    assert model_messages == redis, (
         f"session {session_id!r} differs across storage: "
         f"PostgreSQL={postgres!r}, Redis={redis!r}"
     )
@@ -170,7 +172,7 @@ async def assert_session_deleted(session_id: str) -> SessionStorageSnapshot:
     """Assert that neither PostgreSQL nor Redis contains session messages."""
     snapshot = await get_session_storage(session_id)
     postgres = _message_dicts(snapshot.postgres_messages)
-    redis = _message_dicts(snapshot.redis_messages)
+    redis = snapshot.redis_messages
     assert not postgres, (
         f"session {session_id!r} still has PostgreSQL messages: {postgres!r}"
     )

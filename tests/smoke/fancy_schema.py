@@ -13,8 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field
 
-from dynamic_agent_client import AgentOperator, DynamicAgentClient, ToolExecutionEvent, agent_tool
+from dynamic_agent_client import AgentOperator, DynamicAgentTaskClient, ToolExecutionEvent, agent_tool
 from dynamic_agent_client.service_handler import ServiceHandler
+from tests.test_util.smoke_turns import SmokeTurns
 
 
 class SearchFilter(BaseModel):
@@ -84,11 +85,12 @@ class FancySchemaOperator(AgentOperator):
         return {"receipt": receipt, "row_sums": [sum(row) for row in matrix]}
 
 
-async def run_case(client, operator, tool, request, expected):
+async def run_case(turns, operator, tool, request, expected):
     """Require a successful real tool call with correct values and a used result."""
     events = []
     before = len(operator.calls)
-    response = await asyncio.wait_for(client.trigger(request, on_event=events.append), 120)
+    turns.client.on_event = events.append
+    response = await turns.run(request)
     print(f"{tool} response: {response}", flush=True)
     executions = operator.calls[before:]
     assert executions, f"Agent did not execute {tool}"
@@ -104,12 +106,12 @@ async def main():
     """Run live schema cases in a fresh session and remove its messages afterward."""
     load_dotenv()
     client = None
-    await DynamicAgentClient.connect(f"http://localhost:{os.getenv('PORT', '7777')}")
+    await DynamicAgentTaskClient.connect(f"http://localhost:{os.getenv('PORT', '7777')}")
     try:
-        client = await DynamicAgentClient.create(
+        client = await DynamicAgentTaskClient.create(
             setting="Use the requested tool with the supplied values. Return its exact execution receipt in your final answer.",
-            session_id="smoke-fancy-schema-" + uuid4().hex[:8],
         )
+        turns = SmokeTurns(client)
         operator = FancySchemaOperator()
         await client.add_operator(operator)
 
@@ -117,14 +119,14 @@ async def main():
         count = random.randint(2, 20)
         label = "probe-" + uuid4().hex[:8]
         expected = dict(metadata={"source": label}, count=count, ratio=0.75, enabled=True, label=label)
-        await run_case(client, operator, "basic",
+        await run_case(turns, operator, "basic",
             f"Call basic: metadata has source '{label}', count is {count}, ratio is 0.75, enabled is true, and label is '{label}'.",
             expected)
 
         matrix = [[count, 2], [3, 4]]
         expected = dict(filters=dict(category="article", owner=None, scores={"quality": 0.75}, limit=3),
             matrix=matrix, groups={"alpha": [0.25, 0.5]}, key=count, mode="thorough", note=None)
-        await run_case(client, operator, "search",
+        await run_case(turns, operator, "search",
             f"Call search with article filters: owner null, quality score 0.75, limit 3. "
             f"Matrix rows are [{count}, 2] and [3, 4]. Groups has alpha scores 0.25 and 0.5. "
             f"Use integer key {count}, thorough mode, and null note.", expected)
@@ -132,7 +134,7 @@ async def main():
         # Exercise the other union branch and omitted defaults in another turn.
         expected = dict(filters=dict(category="video", owner="Ada", scores={}, limit=10),
             matrix=[[1]], groups={}, key=label, mode="fast", note=None)
-        await run_case(client, operator, "search",
+        await run_case(turns, operator, "search",
             f"Call search for category video with owner Ada. Use matrix [[1]], empty groups, and string key '{label}'. "
             "Omit scores, limit, mode, and note to use their defaults.", expected)
         print("ALL FANCY SCHEMA SMOKES PASSED", flush=True)
@@ -144,7 +146,7 @@ async def main():
                     await asyncio.wait_for(client.stop(), 10)
                 finally:
                     await client.close()
-                    await DynamicAgentClient.delete_session(session_id)
+                    await DynamicAgentTaskClient.delete_session(session_id)
         finally:
             await ServiceHandler.stop()
 

@@ -3,7 +3,7 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
-from dynamic_agent_client import AgentResponseChunk, CompactionEvent, DynamicAgentChatClient
+from dynamic_agent_client import AgentResponseChunk, CompactionEvent, DynamicAgentChatClient, TriggerResult
 from dynamic_agent_client.service_handler import ServiceHandler
 
 
@@ -18,7 +18,7 @@ class CompactionCallbackTest(unittest.IsolatedAsyncioTestCase):
             while (message := await wire.get()) is not None:
                 yield message
 
-        async def post_trigger(session_id, text, *, trigger_id):
+        async def post_trigger(session_id, text, *, trigger_id, images):
             start = CompactionEvent(
                 session_id=session_id, trigger_id=trigger_id, runner_id="compact-1",
                 parent_runner_id="main", tool_call_id="operation-1", status="started",
@@ -32,18 +32,24 @@ class CompactionCallbackTest(unittest.IsolatedAsyncioTestCase):
             ):
                 wire.put_nowait(frame.model_dump_json())
             wire.put_nowait(None)
+            await asyncio.sleep(0)  # Exercise frames that arrive before the HTTP receipt.
+            return TriggerResult(success=True, trigger_id=trigger_id)
 
         events, compact_events, chunks = [], [], []
         client.websocket = messages()
         listener = asyncio.create_task(client._listen())
+        replies = []
+        client.on_event = events.append
+        client.on_chunk = chunks.append
+        client.on_compact = compact_events.append
+        client.on_complete = replies.append
         with patch.object(ServiceHandler, "trigger", side_effect=post_trigger):
-            answer = await asyncio.wait_for(client.trigger(
-                "continue", on_chunk=chunks.append, on_event=events.append, on_compact=compact_events.append,
-            ), timeout=2)
+            receipt = await asyncio.wait_for(client.trigger("continue"), timeout=2)
         await listener
         client.websocket = None
         await client.close()
-        self.assertEqual(answer, "ready")
+        self.assertTrue(receipt.success)
+        self.assertEqual(replies, ["ready"])
         self.assertEqual(events, compact_events)
         self.assertEqual([event.status for event in events], ["started", "succeeded"])
         self.assertEqual([event.tool_call_id for event in events], ["operation-1"] * 2)

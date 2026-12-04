@@ -59,12 +59,12 @@ One List per cached chat. Each element is a JSON message from the persisted hist
 | Field | Type | Constraints | Description |
 | --- | --- | --- | --- |
 | `role` | `str` | Required by the application model | Message role |
-| `content` | `str` | Required by the application model | Message content |
+| `content` | String or content-block array | Required | Text or model-ready multimodal input |
 
 Constraints and indexes:
 
 - Append with `RPUSH` and read with `LRANGE 0 -1`. There are no relational primary keys, foreign keys, or secondary indexes.
-- New list entries include message_id and optional tool_calls/tool_call_id; legacy entries remain readable.
+- Each entry contains model fields, including `tool_calls` or `tool_call_id` when applicable. A separate `:revision` key tracks the last PostgreSQL sequence number. The service rebuilds old-format lists from PostgreSQL.
 - Writes set no TTL. Chat expiration removes the cache while retaining PostgreSQL messages.
 
 ### `chat:{session_id}:meta`

@@ -43,7 +43,7 @@ class AgentRunner:
         self._tools: list[dict] = []
         self._full_assistant_text = ""
         self.trigger_id: str | None = None
-        self._invoke_task: asyncio.Task | None = None
+        self._execution_tasks: set[asyncio.Task] = set()
         self._continuation_task: asyncio.Task | None = None
         self.on_messages = None
         self.on_error = None
@@ -53,6 +53,9 @@ class AgentRunner:
         self._last_total_tokens = 0
         self._persisted_text_length = 0
         self.on_compact = None
+        self.action_lock = asyncio.Lock()
+        self.pending_input_bytes = 0
+        self.take_follow_ups = None
 
     @property
     def accumulated_assistant_text(self) -> str:
@@ -81,32 +84,19 @@ class AgentRunner:
     async def invoke(self) -> None:
         """Track the active invocation so stop can cancel every continuation."""
         task = asyncio.current_task()
-        self._invoke_task = task
+        self._execution_tasks.add(task)
         try:
-            await self._invoke()
+            while await self._invoke():
+                pass
         finally:
-            if self._invoke_task is task:
-                self._invoke_task = None
+            self._execution_tasks.discard(task)
 
-    async def _invoke(self) -> None:
-        """Invoke the model and finalize runner state before announcing completion."""
+    async def _invoke(self) -> bool:
+        """Return true when a follow-up supersedes the model's proposed action."""
         if self.state is not AgentState.RUNNING:
             raise RuntimeError(f"Agent is {self.state}")
 
-        # The service runs the separate task agent before a hard-limit invocation.
-        estimated = len(json.dumps(self._running_message_list, ensure_ascii=False).encode("utf-8")) // 3
-        count = max(self._last_total_tokens, estimated)
-        if self.on_compact is not None and count >= self.hard_limit_count:
-            replacement = await self.on_compact()
-            self._running_message_list = [self._running_message_list[0], *replacement]
-            self._last_total_tokens = 0
-            count = len(json.dumps(self._running_message_list, ensure_ascii=False).encode("utf-8")) // 3
-            if count >= self.hard_limit_count:
-                raise RuntimeError("Compacted context still exceeds the hard limit")
-        messages = list(self._running_message_list)
-        if self.on_compact is not None and count >= self.soft_limit_count:
-            messages[0] = {**messages[0], "content": messages[0]["content"] +
-                          "\nContext soft limit reached. Consider calling MemoryOperator_compact()."}
+        messages = await self._request_messages()
         previous_text = self._full_assistant_text
         invoke_response = await self._response_handler.invoke(
             messages=messages,
@@ -118,35 +108,73 @@ class AgentRunner:
         self._full_assistant_text = previous_text + (invoke_response.full_text or "")
 
         self._last_total_tokens = getattr(invoke_response, "total_tokens", 0) or 0
-        assistant = self._build_assistant_tool_call_message(invoke_response) if invoke_response.tool_calls else {
+        async with self.action_lock:
+            superseded = bool(self.pending_input_bytes)
+            await self._commit_response(invoke_response, superseded)
+        return superseded
+
+    async def _request_messages(self) -> list[dict]:
+        """Check the input size, compact if needed, and append waiting user text last."""
+        compacted = False
+        while True:
+            async with self.action_lock:
+                size = len(json.dumps(self._running_message_list, ensure_ascii=False).encode("utf-8"))
+                count = max(self._last_total_tokens, size // 3) + self.pending_input_bytes // 3
+                if self.on_compact is None or count < self.hard_limit_count:
+                    self._running_message_list.extend(await self.drain_follow_ups())
+                    break
+            if compacted:
+                raise RuntimeError("Compacted context still exceeds the hard limit")
+            replacement = await self.on_compact()
+            self._running_message_list = [self._running_message_list[0], *replacement]
+            self._last_total_tokens = 0
+            compacted = True
+
+        messages = list(self._running_message_list)
+        if self.on_compact is not None and count >= self.soft_limit_count:
+            messages[0] = {**messages[0], "content": messages[0]["content"] +
+                          "\nContext soft limit reached. Consider calling MemoryOperator_compact()."}
+        return messages
+
+    async def drain_follow_ups(self) -> list[dict]:
+        """Commit accepted user messages in arrival order at a safe boundary."""
+        if not self.pending_input_bytes:
+            return []
+        messages = await self.take_follow_ups()
+        self.pending_input_bytes = 0
+        return messages
+
+    async def _commit_response(self, invoke_response, superseded: bool) -> None:
+        """Record streamed text and dispatch only the action selected at the gate."""
+        calls = [] if superseded else invoke_response.tool_calls
+        assistant = self._build_assistant_tool_call_message(invoke_response) if calls else {
             "role": "assistant", "content": invoke_response.full_text or "",
         }
-        if self.on_messages is not None:
+        if self.on_messages is not None and (not superseded or assistant["content"]):
             await self.on_messages([assistant])
+        if superseded and assistant["content"]:
+            self._running_message_list.append(assistant)
         self._persisted_text_length = len(self._full_assistant_text)
-        finished = not invoke_response.tool_calls
+        finished = not calls and not superseded
+        terminal_text = ""
         if finished:
-            # Keep the completed text available to the session's persistence callback.
+            terminal_text = self._full_assistant_text if self.parent_runner is not None else assistant["content"]
             self._complete_run()
         await self._emit_chunk(AgentResponseChunk(
             type="agent_chunk",
-            text=(
-                self._full_assistant_text
-                if finished and self.parent_runner is not None
-                else ""
-            ),
+            text=terminal_text,
             invoked=True,
             finished=finished,
             cached_input_tokens=getattr(invoke_response, "cached_input_tokens", None),
         ))
 
-        if invoke_response.tool_calls:
+        if calls:
             if self._send_tool_calls is None:
                 raise RuntimeError("Tool call sender is not configured")
 
-            self._running_message_list.append(self._build_assistant_tool_call_message(invoke_response))
-            self._start_tool_result_gather(invoke_response.tool_calls)
-            await self._send_tool_calls(invoke_response.tool_calls)
+            self._running_message_list.append(assistant)
+            self._start_tool_result_gather(calls)
+            await self._send_tool_calls(calls)
 
     async def _handle_response_chunk(self, chunk: AgentResponseChunk) -> None:
         """Forward model stream chunks with runner metadata."""
@@ -181,8 +209,9 @@ class AgentRunner:
         self.pending_tool_results[tool_call_id] = content
 
         if self._all_tool_results_received():
-            if self._continuation_task is None or self._continuation_task.done():
-                self._continuation_task = asyncio.create_task(self._continue_safely())
+            self._continuation_task = asyncio.create_task(self._continue_safely())
+            self._execution_tasks.add(self._continuation_task)
+            self._continuation_task.add_done_callback(self._execution_tasks.discard)
 
     async def _continue_safely(self) -> None:
         """Report continuation failures instead of leaving the trigger pending."""
@@ -195,12 +224,14 @@ class AgentRunner:
 
     def execution_tasks(self) -> set[asyncio.Task]:
         """Return owned tasks that must finish cancellation before runner reuse."""
-        return {task for task in (self._invoke_task, self._continuation_task) if task and not task.done()}
+        tasks = self._execution_tasks.copy()
+        if self._continuation_task is not None:
+            tasks.add(self._continuation_task)
+        return {task for task in tasks if not task.done()}
 
     def reset_after_stop(self) -> None:
         """Release execution state once owned tasks have been cancelled."""
         self._complete_run()
-        self._invoke_task = None
         self._continuation_task = None
 
     def _start_tool_result_gather(self, tool_calls: list[AgentToolCall]) -> None:

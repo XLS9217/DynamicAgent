@@ -46,7 +46,7 @@ class SessionStorageCleanupIntegrationTest(unittest.IsolatedAsyncioTestCase):
                             [message.public_message() for message in snapshot.postgres_messages],
                             expected,
                         )
-                        self.assertEqual(await session.load_messages(), expected)
+                        self.assertEqual(await session.load_model_messages(), expected)
                         await assert_session_persisted(session_id, expected)
                 finally:
                     try:

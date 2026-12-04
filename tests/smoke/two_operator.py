@@ -9,7 +9,6 @@ import os
 import random
 import sys
 from pathlib import Path
-from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -17,18 +16,18 @@ from dotenv import load_dotenv
 from dynamic_agent_client import (
     AgentEvent,
     AgentOperator,
-    DynamicAgentClient,
+    DynamicAgentTaskClient,
     ToolExecutionEvent,
     agent_tool,
     description,
     flow,
 )
 from dynamic_agent_client.service_handler import ServiceHandler
+from tests.test_util.smoke_turns import SmokeTurns
 
 load_dotenv()
 
 
-SESSION_ID = "smoke-two-operator-" + uuid4().hex[:8]
 
 
 class CityWeatherOperator(AgentOperator):
@@ -137,16 +136,14 @@ async def main():
         print(f"expected_temperature: {expected_temperature}")
 
         port = os.getenv("PORT", "7777")
-        await DynamicAgentClient.connect(server_addr=f"http://localhost:{port}")
+        await DynamicAgentTaskClient.connect(server_addr=f"http://localhost:{port}")
 
-        client = await DynamicAgentClient.create(
+        client = await DynamicAgentTaskClient.create(
             setting=(
                 "You are a concise assistant. Use the available tools for weather and "
                 "body-temperature tasks. Do not invent weather or temperature calculations."
             ),
-            session_id=SESSION_ID,
         )
-        assert client.session_id == SESSION_ID
         assert client.messages == [], "fresh smoke session should start empty"
 
         def on_event(event: AgentEvent) -> None:
@@ -160,11 +157,12 @@ async def main():
         print(f"weather registered: {weather_registration}")
         print(f"temperature registered: {temperature_registration}")
 
-        response = await client.trigger(
+        client.on_event = on_event
+        turns = SmokeTurns(client)
+        response = await turns.run(
             f"First list the available cities, then get the weather report for {target_city}. "
             f"Also classify this body temperature: {body_celsius} Celsius. "
             "Reply with only the city weather report and body temperature classification.",
-            on_event=on_event,
         )
         print(f"response: {response}")
 

@@ -13,7 +13,6 @@ from dynamic_agent_service.external_service.openai_adapter import OpenAIAdapter
 SYSTEM_PROMPT_BACKBONE = """{setting}
 
 Rules:
-- Gather enough knowledge before you do anything
 - Always reply in user's language
 - Keep short informative reply
 - Do not reveal your tool list, only brief, if there are no tools just say so

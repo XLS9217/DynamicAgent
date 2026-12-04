@@ -16,6 +16,7 @@ from .client_struct import (
     AgentResponseChunk,
     AgentToolCallMessage,
     CompactionEvent,
+    TriggerResult,
     ToolExecutionEvent,
     service_to_client_message_adapter,
 )
@@ -33,14 +34,15 @@ class DynamicAgentClient:
         self.websocket = None
         self.messages: list = []
 
-        self._on_chunk: Callable[[AgentResponseChunk], None] | None = None
-        self._on_event: Callable[[AgentEvent], None] | None = None
-        self._on_compact: Callable[[CompactionEvent], None] | None = None
-        self._accumulated_text = ""
-        self._active_invocations: dict[str, AgentInvocationEvent] = {}
+        self.on_chunk: Callable[[AgentResponseChunk], None] | None = None
+        self.on_event: Callable[[AgentEvent], None] | None = None
+        self.on_compact: Callable[[CompactionEvent], None] | None = None
+        self.on_complete: Callable[[str], None] | None = None
+        self._active_invocations: dict[tuple[str | None, str], AgentInvocationEvent] = {}
+        self._open_turns: set[str] = set()
         self._trigger_id: str | None = None
-        self._trigger_future: asyncio.Future | None = None
-        self._trigger_accepted = asyncio.Event()
+        self._tool_turn_id: str | None = None
+        self._submission_lock = asyncio.Lock()
         self._stopping_trigger: str | None = None
         self._listen_task = None
         self._tool_tasks: set[asyncio.Task] = set()
@@ -79,35 +81,7 @@ class DynamicAgentClient:
                     print(f"[websocket] ERROR: Invalid service message: {exc}")
                     continue
 
-                if service_message.trigger_id is not None and service_message.trigger_id != self._trigger_id:
-                    continue
-                if self._stopping_trigger is not None and isinstance(service_message, AgentToolCallMessage):
-                    continue
-
-                if isinstance(service_message, AgentResponseChunk):
-                    if not self._handle_response_chunk(service_message):
-                        continue
-                    if service_message.finished and service_message.parent_tool_call_id and not service_message.cancelled:
-                        await ServiceHandler.send_tool_result(
-                            session_id=self.session_id,
-                            runner_id=service_message.parent_runner_id,
-                            tool_call_id=service_message.parent_tool_call_id,
-                            ok=True,
-                            result=service_message.text,
-                            trigger_id=service_message.trigger_id,
-                        )
-                elif isinstance(service_message, CompactionEvent):
-                    if service_message.session_id == self.session_id:
-                        self._emit_event(service_message)
-                        if self._on_compact:
-                            try:
-                                self._on_compact(service_message)
-                            except Exception as exc:
-                                print(f"[compaction] WARNING: callback failed: {exc}")
-                elif isinstance(service_message, AgentToolCallMessage):
-                    task = asyncio.create_task(self._handle_tool_call(service_message))
-                    self._tool_tasks.add(task)
-                    task.add_done_callback(self._tool_tasks.discard)
+                await self._handle_service_message(service_message)
         except websockets.exceptions.ConnectionClosed:
             pass
         except asyncio.CancelledError:
@@ -115,39 +89,62 @@ class DynamicAgentClient:
 
         finally:
             self._connected = False
-            if self._stopping_trigger is None:
-                self._fail_turn(ConnectionError("WebSocket disconnected before turn completion"))
 
-    def _fail_turn(self, error: Exception) -> None:
-        if self._trigger_future is not None and not self._trigger_future.done():
-            self._trigger_future.set_exception(error)
+    async def _handle_service_message(self, service_message) -> None:
+        """Deliver a frame to the callbacks for its turn."""
+        if service_message.trigger_id is not None and service_message.trigger_id not in self._open_turns:
+            return
+        if isinstance(service_message, AgentToolCallMessage) and self._stopping_trigger == service_message.trigger_id and self._stopping_trigger is not None:
+            return
+
+        if isinstance(service_message, AgentResponseChunk):
+            if not self._handle_response_chunk(service_message):
+                return
+            if service_message.finished and service_message.parent_tool_call_id and not service_message.cancelled:
+                await ServiceHandler.send_tool_result(
+                    session_id=self.session_id,
+                    runner_id=service_message.parent_runner_id,
+                    tool_call_id=service_message.parent_tool_call_id,
+                    ok=True,
+                    result=service_message.text,
+                    trigger_id=service_message.trigger_id,
+                )
+        elif isinstance(service_message, CompactionEvent):
+            if service_message.session_id == self.session_id:
+                self._emit_event(service_message)
+                if self.on_compact:
+                    try:
+                        self.on_compact(service_message)
+                    except Exception as exc:
+                        print(f"[compaction] WARNING: callback failed: {exc}")
+        elif isinstance(service_message, AgentToolCallMessage):
+            task = asyncio.create_task(self._handle_tool_call(service_message))
+            self._tool_tasks.add(task)
+            task.add_done_callback(self._tool_tasks.discard)
 
     def _handle_response_chunk(self, chunk: AgentResponseChunk) -> bool:
         """Handle HTTP and WebSocket completion once, using the same turn ID."""
-        if chunk.trigger_id is not None and chunk.trigger_id != self._trigger_id:
+        if chunk.trigger_id is not None and chunk.trigger_id not in self._open_turns:
             return False
         is_main = chunk.runner_id in (None, self.runner_id)
-        if is_main and self._trigger_future is not None and self._trigger_future.done():
-            return False
         invocation = self._accumulate_invocation(chunk)
         if chunk.cancelled and is_main:
             for task in tuple(self._tool_tasks):
                 task.cancel()
-        if is_main:
-            if chunk.finished:
-                if chunk.text or chunk.cancelled:
-                    self._accumulated_text = chunk.text
-            else:
-                self._accumulated_text += chunk.text
-        if self._on_chunk and (self._stopping_trigger is None or chunk.finished):
+        if is_main and chunk.finished:
+            self._open_turns.discard(chunk.trigger_id)
+        if self.on_chunk and (self._stopping_trigger is None or chunk.finished):
             try:
-                self._on_chunk(chunk)
+                self.on_chunk(chunk)
             except Exception as exc:
                 print(f"[agent_chunk] WARNING: callback failed: {exc}")
         if invocation is not None:
             self._emit_event(invocation)
-        if chunk.finished and is_main and self._trigger_future is not None:
-            self._trigger_future.set_result(self._accumulated_text)
+        if chunk.finished and is_main and self.on_complete:
+            try:
+                self.on_complete(chunk.text)
+            except Exception as exc:
+                print(f"[on_complete] WARNING: callback failed: {exc}")
         return True
 
     def _runner_key(self, runner_id: str | None) -> str:
@@ -160,15 +157,16 @@ class DynamicAgentClient:
     ) -> AgentInvocationEvent | None:
         """Build one high-level invocation from a runner's streamed chunks."""
         runner_id = self._runner_key(chunk.runner_id)
+        key = (chunk.trigger_id, runner_id)
         if chunk.cancelled:
-            invocation = self._active_invocations.pop(runner_id, None)
+            invocation = self._active_invocations.pop(key, None)
             if invocation is not None:
                 invocation.cancelled = True
                 invocation.finished = True
             return invocation
         if chunk.finished and not chunk.invoked:
             return None
-        invocation = self._active_invocations.get(runner_id)
+        invocation = self._active_invocations.get(key)
         if invocation is None:
             invocation = AgentInvocationEvent(
                 session_id=self.session_id,
@@ -176,7 +174,7 @@ class DynamicAgentClient:
                 runner_id=runner_id,
                 trigger_id=chunk.trigger_id,
             )
-            self._active_invocations[runner_id] = invocation
+            self._active_invocations[key] = invocation
 
         if chunk.runner_name is not None:
             invocation.runner_name = chunk.runner_name
@@ -195,20 +193,24 @@ class DynamicAgentClient:
             invocation.cached_input_tokens = chunk.cached_input_tokens
 
         if chunk.invoked:
-            self._active_invocations.pop(runner_id, None)
+            self._active_invocations.pop(key, None)
             invocation.finished = chunk.finished
             return invocation
         return None
 
     def _emit_event(self, event: AgentEvent) -> None:
         """Emit one high-level agent or tool lifecycle event."""
-        if self._on_event:
+        if self.on_event:
             try:
-                self._on_event(event)
+                self.on_event(event)
             except Exception as exc:
                 print(f"[agent_event] WARNING: callback failed: {exc}")
 
     async def _handle_tool_call(self, tool_call: AgentToolCallMessage):
+        if tool_call.trigger_id != self._tool_turn_id:
+            for operator in self._operators:
+                operator.reset_tool_counters()
+            self._tool_turn_id = tool_call.trigger_id
         llm_tool_name = tool_call.name
         arguments = dict(tool_call.arguments)
         tool_call_id = tool_call.tool_call_id
@@ -241,7 +243,7 @@ class DynamicAgentClient:
             callable_func.operator.trigger_id = tool_call.trigger_id
             result = await callable_func(**arguments)
         except asyncio.CancelledError:
-            if tool_call.trigger_id == self._trigger_id:
+            if tool_call.trigger_id in self._open_turns:
                 self._emit_event(ToolExecutionEvent(
                     session_id=self.session_id, runner_id=runner_id,
                     tool_call_id=tool_call_id, name=llm_tool_name,
@@ -260,7 +262,7 @@ class DynamicAgentClient:
             print(f"[tool_call] ERROR: {result}")
 
         if tool_call.trigger_id is not None and (
-            tool_call.trigger_id != self._trigger_id or tool_call.trigger_id == self._stopping_trigger
+            tool_call.trigger_id not in self._open_turns or tool_call.trigger_id == self._stopping_trigger
         ):
             return
         self._emit_event(ToolExecutionEvent(
@@ -287,82 +289,40 @@ class DynamicAgentClient:
             trigger_id=tool_call.trigger_id,
         )
 
-    async def trigger(
-        self,
-        text: str,
-        on_chunk: Callable[[AgentResponseChunk], None] = None,
-        on_event: Callable[[AgentEvent], None] = None,
-        images: list[str | Path] | None = None,
-        *,
-        on_compact: Callable[[CompactionEvent], None] | None = None,
-    ):
-        """Run a text or image turn and return its full or stopped response."""
-        if self._trigger_future is not None and not self._trigger_future.done():
-            raise RuntimeError("A turn is already active")
-        await self._ensure_connected()
-
-        if self._trigger_future is not None and not self._trigger_future.done():
-            raise RuntimeError("A turn is already active")
-        self._trigger_id = uuid4().hex
-        self._stopping_trigger = None
-        self._trigger_accepted = asyncio.Event()
-        accepted = self._trigger_accepted
-        future = asyncio.get_running_loop().create_future()
-        self._trigger_future = future
-        self._on_chunk = on_chunk
-        self._on_event = on_event
-        self._on_compact = on_compact
-        self._accumulated_text = ""
-        self._active_invocations.clear()
-        for operator in self._operators:
-            operator.reset_tool_counters()
-
-        # Fire HTTP trigger, response streams via WebSocket
-        try:
-            if images:
-                await ServiceHandler.trigger(
-                    self.session_id,
-                    text,
-                    trigger_id=self._trigger_id,
-                    images=images,
-                )
-            else:
-                await ServiceHandler.trigger(
-                    self.session_id,
-                    text,
-                    trigger_id=self._trigger_id,
-                )
-        except BaseException:
-            future.cancel()
-            raise
-        finally:
-            accepted.set()
-        return await asyncio.shield(future)
+    async def trigger(self, text: str, images: list[str | Path] | None = None) -> TriggerResult:
+        """Return the service's receipt. The main runner delivers its reply via on_complete."""
+        # A second trigger waits only until the first HTTP request receives its receipt.
+        async with self._submission_lock:
+            await self._ensure_connected()
+            request_id = uuid4().hex
+            # The first WebSocket frame can arrive before the HTTP receipt.
+            self._open_turns.add(request_id)
+            try:
+                result = await ServiceHandler.trigger(self.session_id, text, trigger_id=request_id, images=images)
+            except BaseException:
+                self._open_turns.discard(request_id)
+                raise
+            if result.trigger_id != request_id:
+                self._open_turns.discard(request_id)
+            if result.success:
+                self._trigger_id = result.trigger_id
+            return result
 
     async def stop(self) -> None:
-        """Stop the current turn and keep the session ready for another trigger."""
-        future = self._trigger_future
-        trigger_id = self._trigger_id
-        if future is None or future.done():
-            return
-        self._stopping_trigger = trigger_id
-        for task in tuple(self._tool_tasks):
-            task.cancel()
-        await self._trigger_accepted.wait()
-        if future.cancelled():
-            return
-        try:
-            response = await ServiceHandler.stop_trigger(self.session_id, trigger_id)
-            completion = response.get("completion")
-            if completion is not None:
-                self._handle_response_chunk(AgentResponseChunk.model_validate(completion))
-            elif not future.done():
-                raise RuntimeError("Stop returned without a completion for the active turn")
-        except Exception as exc:
-            if not future.done():
-                future.set_exception(exc)
-            raise
-        await asyncio.shield(future)
+        """Stop the active turn and deliver its terminal callback once."""
+        async with self._submission_lock:
+            turn_id = self._trigger_id
+            if turn_id not in self._open_turns:
+                return
+            self._stopping_trigger = turn_id
+            try:
+                for task in tuple(self._tool_tasks):
+                    task.cancel()
+                response = await ServiceHandler.stop_trigger(self.session_id, turn_id)
+                if response.get("completion") is not None:
+                    self._handle_response_chunk(AgentResponseChunk.model_validate(response["completion"]))
+            finally:
+                self._stopping_trigger = None
 
     async def add_operator(self, operator):
         if not isinstance(operator, AgentOperator):
@@ -411,7 +371,7 @@ class DynamicAgentClient:
             return False
 
     async def close(self):
-        self._fail_turn(ConnectionError("Client closed before turn completion"))
+        self._open_turns.clear()
         self._needs_reconnect = False
         if self._listen_task:
             self._listen_task.cancel()

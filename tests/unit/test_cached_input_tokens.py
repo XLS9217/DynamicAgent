@@ -28,9 +28,9 @@ class CachedInputTokensTest(unittest.IsolatedAsyncioTestCase):
                 sdk = DynamicAgentClient()
                 sdk.session_id = "session"
                 sdk.runner_id = "runner"
-                sdk._trigger_id = "turn"
+                sdk._open_turns.add("turn")
                 events = []
-                sdk._on_event = events.append
+                sdk.on_event = events.append
                 chunks = []
 
                 async def forward(chunk):

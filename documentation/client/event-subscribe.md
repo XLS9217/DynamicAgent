@@ -1,19 +1,20 @@
 # Event Subscriptions
 
-Pass `on_chunk` and/or `on_event` to `client.trigger()`. Both callbacks receive updates from the main agent and its subagents. Supply them on each trigger you want to observe.
+Bind handlers to the client before submitting input. The main runner and subagents produce chunks and events. The main turn delivers the finished reply to `on_complete`.
 
 ## Available Events
 
 | Callback     | Event                    | When it fires                                     | Useful fields                                                                               |
 | ------------ | ------------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `on_complete` | `str` | Once on main-turn completion or stop | Final reply or saved partial text |
 | `on_chunk` | `AgentResponseChunk`   | Streamed text and model/runner completion updates | `text`, `invoked`, `finished`, `runner_id`, `parent_runner_id`                    |
 | `on_event` | `AgentInvocationEvent` | After each completed model invocation             | `text`, `invocation_id`, `finished`, token usage, runner metadata                     |
 | `on_event` | `ToolExecutionEvent`   | Before and after a client-side tool executes      | `name`, `arguments`, `status`, `result`, `error`, `tool_call_id`, `runner_id` |
 | `on_compact` or `on_event` | `CompactionEvent` | When chat compaction starts and when it succeeds, fails or is cancelled | `tool_call_id`, `status`, token usage, `runner_id`, `parent_runner_id`, `error` |
 
-Pass `on_compact=callback` to `trigger()` to subscribe to compaction alone. The same updates also reach `on_event` if supplied. Match them by `tool_call_id` and count usage once on the terminal update. Its token fields sum provider-reported counts across compaction attempts. A missing count is `None`. `succeeded` means the service saved the checkpoint. Both hard-limit compaction and compaction requested via `MemoryOperator_compact` use this lifecycle. The ordinary tool event for the request only confirms that the service queued it.
+Assign `client.on_compact = callback` to subscribe to compaction alone. The same updates also reach `on_event` if supplied. Match them by `tool_call_id` and count usage once on the terminal update. Its token fields sum provider-reported counts across compaction attempts. A missing count is `None`. `succeeded` means the service saved the checkpoint. Both hard-limit compaction and compaction requested via `MemoryOperator_compact` use this lifecycle. The ordinary tool event for the request only confirms that the service queued it.
 
-For model events, `finished=True` means that runner has finished its task. `finished=False` means the model requested tools and may invoke again. On raw chunks, `invoked=True` marks a completed model invocation; ordinary text chunks have it set to `False`.
+For model events, `finished=True` means that runner has finished its task. `finished=False` means the turn continues after tool requests or a user follow-up. On raw chunks, `invoked=True` marks a completed model invocation; ordinary text chunks have it set to `False`.
 
 Tool status follows `started → succeeded` or `started → failed`. Successful events carry `result`; failed events carry `error`. Match these events using `tool_call_id`. For `SubagentOperator.trigger_subagent`, `succeeded` means dispatch succeeded; observe the subagent's model events for its actual completion.
 
@@ -66,7 +67,13 @@ async def main():
     """Subscribe while running a chat turn."""
     await DynamicAgentChatClient.connect("http://localhost:7777")
     client = await DynamicAgentChatClient.create(setting="Reply briefly in English.")
-    answer = await client.trigger("Say hello.", on_chunk=on_chunk, on_event=on_event)
+    replies = asyncio.Queue()
+    client.on_chunk = on_chunk
+    client.on_event = on_event
+    client.on_complete = replies.put_nowait
+    result = await client.trigger("Say hello.")
+    if result.success:
+        await replies.get()
     await client.close()
     await ServiceHandler.stop()
 
@@ -74,6 +81,6 @@ async def main():
 asyncio.run(main())
 ```
 
-Register an [operator](operator.md) before triggering to receive tool events when the model uses it. `trigger()` still returns the completed response in `answer`.
+Register an [operator](operator.md) before triggering to receive tool events when the model uses it. The receipt's `trigger_id` identifies the turn.
 
 Callbacks must be synchronous (`def`) and quick; the SDK does not await them. Schedule asynchronous work separately. For model events and chunks, `parent_runner_id is None` identifies the main agent; a value identifies a subagent. `parent_tool_call_id` links a subagent to the parent tool call that dispatched it.

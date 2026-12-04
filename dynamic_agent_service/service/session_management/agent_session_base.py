@@ -7,7 +7,7 @@ import time
 import uuid
 from fastapi import WebSocket, WebSocketDisconnect
 
-from dynamic_agent_client.client_struct import AgentResponseChunk, AgentToolCallMessage
+from dynamic_agent_client.client_struct import AgentResponseChunk, AgentToolCallMessage, TriggerResult
 from dynamic_agent_service.agent.agent_general_interface import AgentGeneralInterface
 from dynamic_agent_service.agent.agent_structs import AgentState, AgentToolCall
 from dynamic_agent_service.external_service.openai_resource_accessor import OpenAIResourceAccessor
@@ -71,6 +71,7 @@ class AgentSessionBase(ABC):
         self._terminal_chunk: AgentResponseChunk | None = None
         self._stopping = False
         self._completion_lock = asyncio.Lock()
+        self._submitted_text: dict[str, str] = {}
         self._uncommitted_images: list[StoredImagePart] = []
 
     @property
@@ -80,8 +81,7 @@ class AgentSessionBase(ABC):
         if self.agi is None:
             return AgentState.IDLE
         if (
-            self.active_trigger_task is not None
-            and not self.active_trigger_task.done()
+            (self._trigger_open or (self.active_trigger_task is not None and not self.active_trigger_task.done()))
             and self.agi.state is AgentState.IDLE
         ):
             return AgentState.RUNNING
@@ -102,10 +102,14 @@ class AgentSessionBase(ABC):
         messages = await self.read_context()
         return [message.public_message() for message in messages]
 
-    async def load_model_messages(self) -> list[dict]:
-        """Materialize stored image references for one model turn."""
+    async def read_model_context(self) -> list[dict]:
+        """Materialize the session's stored model input."""
         messages = await self.read_context()
-        selected = [await MediaStorage.materialize(message) for message in messages]
+        return [await MediaStorage.materialize(message) for message in messages]
+
+    async def load_model_messages(self) -> list[dict]:
+        """Complete any interrupted tool batch before starting another turn."""
+        selected = await self.read_model_context()
         # Interrupted executions must not leave dangling calls in model context.
         result = []
         pending = {}
@@ -127,6 +131,7 @@ class AgentSessionBase(ABC):
         """Release the client when a background continuation fails."""
         logger.exception("Runner continuation failed", exc_info=error)
         async with self._completion_lock:
+            await self._flush_follow_ups()
             chunk = AgentResponseChunk(type="agent_chunk", text=f"Error: {error}", finished=True,
                                        runner_id=self.agi.runner_id, trigger_id=self.trigger_id)
             self._finish_turn(chunk)
@@ -189,9 +194,8 @@ class AgentSessionBase(ABC):
                 async with self._completion_lock:
                     completion_task = asyncio.current_task()
                     self.active_trigger_task = completion_task
-                    assistant_text = self.agi.accumulated_assistant_text
                     # Each assistant message was already stored by the runner.
-                    self._finish_turn(chunk.model_copy(update={"text": assistant_text}))
+                    self._finish_turn(chunk)
             await self.client.send_json(chunk.model_dump(exclude_none=True))
 
         self.agi.set_stream_callback(stream_callback)
@@ -207,10 +211,39 @@ class AgentSessionBase(ABC):
         """Reserve a turn before its background task starts."""
         self.trigger_id = trigger_id
         self._trigger_open = True
+        self._submitted_text = {trigger_id: text}
         self.agi.set_trigger(trigger_id)
         LogInterface.start_trigger(self.session_id, trigger_id)
         self._uncommitted_images = list(images or [])
         self.active_trigger_task = asyncio.create_task(self.trigger_agent(text, images=images))
+
+    async def submit_trigger(self, text: str, request_id: str) -> TriggerResult:
+        """Start an idle turn or queue text on the current turn under the response gate."""
+        if not text.strip():
+            raise ValueError("A trigger requires text")
+        runner = self.agi._runner
+        async with runner.action_lock:
+            if self._stopping:
+                raise RuntimeError("Turn is stopping")
+            if request_id in self._submitted_text:
+                if self._submitted_text[request_id] != text:
+                    raise ValueError("Request ID already used with different text")
+            elif self._trigger_open:
+                self.accept_follow_up(text)
+                self._submitted_text[request_id] = text
+            else:
+                self.start_trigger(text, request_id)
+            return TriggerResult(success=True, trigger_id=self.trigger_id)
+
+    def accept_follow_up(self, text: str) -> None:
+        """Reject extra input while a task is active. Chat overrides this method."""
+        raise RuntimeError("Task is already running")
+
+    async def _flush_follow_ups(self) -> None:
+        """Keep acknowledged messages in history when a turn ends early."""
+        runner = self.agi._runner
+        async with runner.action_lock:
+            await runner.drain_follow_ups()
 
     def accepts_trigger(self, trigger_id: str | None) -> bool:
         """Discard results and subagent requests from cancelled or previous turns."""
@@ -249,6 +282,7 @@ class AgentSessionBase(ABC):
                 partial = text[self.agi._runner._persisted_text_length:]
                 if partial:
                     await self.append_message("assistant", partial)
+                await self._flush_follow_ups()
                 await LogInterface.cancel_trigger(self.session_id, self.trigger_id, text)
             finally:
                 terminal = AgentResponseChunk(
@@ -342,6 +376,7 @@ class AgentSessionBase(ABC):
                 trigger_id=self.trigger_id,
             )
             async with self._completion_lock:
+                await self._flush_follow_ups()
                 self._finish_turn(error_chunk)
             if self.client is not None:
                 await self.client.send_json(error_chunk.model_dump())

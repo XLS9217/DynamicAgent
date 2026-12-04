@@ -12,7 +12,7 @@ An `AgentOperator` groups Python methods that the model can call as tools. Regis
 ```python
 import asyncio
 
-from dynamic_agent_client import AgentOperator, DynamicAgentClient, agent_tool, description
+from dynamic_agent_client import AgentOperator, DynamicAgentTaskClient, agent_tool, description
 from dynamic_agent_client.service_handler import ServiceHandler
 
 
@@ -36,11 +36,15 @@ class Calculator(AgentOperator):
 
 async def main():
     """Register the calculator and trigger a task."""
-    await DynamicAgentClient.connect("http://localhost:7777")
-    client = await DynamicAgentClient.create(setting="Use the calculator for arithmetic.")
-    await client.add_operator(Calculator())
-    answer = await client.trigger("Add 23 and 19 using the calculator.")
-    print(answer)
+    await DynamicAgentTaskClient.connect("http://localhost:7777")
+    client = await DynamicAgentTaskClient.create(setting="Use the calculator for arithmetic.")
+    calculator = Calculator()
+    await client.add_operator(calculator)
+    replies = asyncio.Queue()
+    client.on_complete = replies.put_nowait
+    result = await client.trigger("Add 23 and 19 using the calculator.")
+    if result.success:
+        print(await replies.get())
     await client.close()
     await ServiceHandler.stop()
 
@@ -194,13 +198,18 @@ from dynamic_agent_client import SubagentOperator
 
 async def main():
     """Delegate arithmetic to a subagent."""
-    await DynamicAgentClient.connect("http://localhost:7777")
-    client = await DynamicAgentClient.create(
+    await DynamicAgentTaskClient.connect("http://localhost:7777")
+    client = await DynamicAgentTaskClient.create(
         setting="Delegate arithmetic to a subagent with the Calculator operator.",
     )
-    await client.add_operator(SubagentOperator(candidate_operators=[Calculator()]))
-    answer = await client.trigger("Ask a calculator subagent to add 23 and 19.")
-    print(answer)
+    calculator = Calculator()
+    delegate = SubagentOperator(candidate_operators=[calculator])
+    await client.add_operator(delegate)
+    replies = asyncio.Queue()
+    client.on_complete = replies.put_nowait
+    result = await client.trigger("Ask a calculator subagent to add 23 and 19.")
+    if result.success:
+        print(await replies.get())
     await client.close()
     await ServiceHandler.stop()
 ```

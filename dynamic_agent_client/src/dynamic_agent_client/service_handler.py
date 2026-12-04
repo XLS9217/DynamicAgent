@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 from .session_struct import CreateSessionRequest
+from .client_struct import TriggerResult
 
 import httpx
 import websockets
@@ -119,7 +120,7 @@ class ServiceHandler:
         text: str,
         trigger_id: str | None = None,
         images: list[str | Path] | None = None,
-    ):
+    ) -> TriggerResult:
         """Trigger a text turn or upload raw images for a multimodal turn."""
         if not images:
             resp = await cls._http.post(
@@ -138,8 +139,9 @@ class ServiceHandler:
                     data={"session_id": session_id, "text": text, "trigger_id": trigger_id or ""},
                     files=files,
                 )
-        resp.raise_for_status()
-        return resp.json()
+        if resp.is_error:
+            return TriggerResult(success=False)
+        return TriggerResult.model_validate(resp.json())
 
     @classmethod
     async def stop_trigger(cls, session_id: str, trigger_id: str) -> dict:

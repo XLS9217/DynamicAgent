@@ -84,6 +84,13 @@ class CompactionEvent(BaseModel):
     error: str | None = None
 
 
+class TriggerResult(BaseModel):
+    """Receipt for submitted input. An accepted message belongs to the returned turn."""
+
+    success: bool
+    trigger_id: str | None = None
+
+
 AgentEvent = Annotated[
     AgentInvocationEvent | ToolExecutionEvent | CompactionEvent,
     Field(discriminator="type"),

@@ -10,7 +10,6 @@ import os
 import random
 import sys
 from pathlib import Path
-from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -18,18 +17,18 @@ from dotenv import load_dotenv
 from dynamic_agent_client import (
     AgentEvent,
     AgentOperator,
-    DynamicAgentClient,
+    DynamicAgentTaskClient,
     ToolExecutionEvent,
     agent_tool,
     description,
     flow,
 )
 from dynamic_agent_client.service_handler import ServiceHandler
+from tests.test_util.smoke_turns import SmokeTurns
 
 load_dotenv()
 
 
-SESSION_ID = "smoke-one-operator-" + uuid4().hex[:8]
 
 
 class LinearAlgebraOperator(AgentOperator):
@@ -81,16 +80,14 @@ async def main():
         print(f"expected: {expected}")
 
         port = os.getenv("PORT", "7777")
-        await DynamicAgentClient.connect(server_addr=f"http://localhost:{port}")
+        await DynamicAgentTaskClient.connect(server_addr=f"http://localhost:{port}")
 
-        client = await DynamicAgentClient.create(
+        client = await DynamicAgentTaskClient.create(
             setting=(
                 "You are a concise assistant. Use available tools for linear algebra. "
                 "Do not calculate matrix operations mentally."
             ),
-            session_id=SESSION_ID,
         )
-        assert client.session_id == SESSION_ID
         assert client.messages == [], "fresh smoke session should start empty"
 
         def on_event(event: AgentEvent) -> None:
@@ -101,10 +98,11 @@ async def main():
         result = await client.add_operator(operator)
         print(f"operator registered: {result}")
 
-        response = await client.trigger(
+        client.on_event = on_event
+        turns = SmokeTurns(client)
+        response = await turns.run(
             f"Use the linear algebra tool to multiply matrix {matrix} by vector {vector}. "
             "Reply with only the resulting vector.",
-            on_event=on_event,
         )
         print(f"response: {response}")
 

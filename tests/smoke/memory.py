@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from dynamic_agent_client import DynamicAgentChatClient
 from dynamic_agent_client.operator import AgentOperator, agent_tool
 from dynamic_agent_client.service_handler import ServiceHandler
+from tests.test_util.smoke_turns import SmokeTurns
 from dynamic_agent_service.__main__ import app
 from dynamic_agent_service.external_service.pg_instance import PgInstance
 from dynamic_agent_service.service.session_accessor import SessionAccessor
@@ -54,8 +55,10 @@ async def main():
         client=await DynamicAgentChatClient.create(
             setting='Use tools when asked. Preserve the evidence code in memory. Keep compacted under 120 words. Answer briefly.',
             session_id=session_id,soft_limit_count=1600,hard_limit_count=2400)
-        await client.add_operator(EvidenceOperator())
-        await asyncio.wait_for(client.trigger('Call EvidenceOperator_read, remember its code, then reply with only that code.'),120)
+        evidence = EvidenceOperator()
+        await client.add_operator(evidence)
+        turns = SmokeTurns(client)
+        await asyncio.wait_for(turns.run('Call EvidenceOperator_read, remember its code, then reply with only that code.'),120)
         all_messages=await SessionAccessor.load_messages(session_id)
         calls=[c['function']['name'] for m in all_messages for c in (m.tool_calls or [])]
         assert 'EvidenceOperator_read' in calls
@@ -67,9 +70,9 @@ async def main():
         restored=await SessionManager.get(session_id).load_model_messages()
         assert restored[0]['role']=='user' and restored[0]['content'].startswith('Previous conversation has been compacted.')
         before=len(checkpoints)
-        await asyncio.wait_for(client.trigger('Call MemoryOperator_compact now, with no arguments, then reply briefly.'),120)
+        await asyncio.wait_for(turns.run('Call MemoryOperator_compact now, with no arguments, then reply briefly.'),120)
         assert len(await MemoryAccessor.all(session_id)) > before
-        reply=await asyncio.wait_for(client.trigger('Use MemoryOperator_list, then check the checkpoint returned, and tell me the evidence code.'),120)
+        reply=await asyncio.wait_for(turns.run('Use MemoryOperator_list, then check the checkpoint returned, and tell me the evidence code.'),120)
         assert 'silver-heron' in reply.lower(),reply
         final=await SessionAccessor.load_messages(session_id)
         calls=[c['function']['name'] for m in final for c in (m.tool_calls or [])]
@@ -77,7 +80,7 @@ async def main():
         report={'status':'passed','soft_limit':1600,'hard_limit':2400,'tool_calls':calls,
                 'checkpoints':len(await MemoryAccessor.all(session_id)),
                 'postgres_reload':True,'recall':reply}
-        output=root/'cache'/'memory-smoke.json';output.parent.mkdir(exist_ok=True)
+        output=Path(os.getenv("CACHE_DIR", root/"cache"))/"memory-smoke.json";output.parent.mkdir(exist_ok=True)
         output.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
         print(json.dumps(report,ensure_ascii=False))
     finally:

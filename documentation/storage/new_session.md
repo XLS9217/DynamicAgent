@@ -1,9 +1,6 @@
 # New Session Message Storage
 
-Session history uses PostgreSQL for message metadata, Redis for a rebuildable
-cache, and `MEDIA_DIR` for image bytes. PostgreSQL and Redis store image
-references only. Base64 image data is created only while building a model
-request.
+Chat history stores image references in PostgreSQL and the original bytes under `MEDIA_DIR`. The Redis chat cache contains model-ready messages, including base64 image URLs. Task sessions keep their transcript in memory and temporary image bytes in Redis.
 
 ## Configuration
 
@@ -165,13 +162,9 @@ and configured storage writes complete.
 
 ## Read and Model Request Flow
 
-1. Load message documents from Redis. On a chat cache miss, load ordered JSONB
-   rows from PostgreSQL, validate them, and repopulate Redis. A task cache miss
-   returns empty history.
-2. Keep stored image blocks as references while the history is in memory.
-3. Immediately before a model invocation, resolve and read each referenced
-   file, verify its size and optional hash, and create the provider content
-   block:
+1. For a chat, load the cached messages starting at the newest checkpoint. If the cache is missing or stale, rebuild the full ordered list from PostgreSQL.
+2. For a task, read the in-memory transcript and resolve any temporary Redis image references.
+3. The model receives image content in this form.
 
 ```json
 {
@@ -183,10 +176,7 @@ and configured storage writes complete.
 }
 ```
 
-The temporary base64 value is sent to the active OpenAI-compatible endpoint and
-is not written to PostgreSQL, Redis, or invocation logs. Text-only messages are
-converted to the same provider format or may remain plain strings when the
-adapter supports both forms.
+A chat cache hit already contains the image URL. The public history endpoint reads PostgreSQL and returns image metadata. A text-only message has string content.
 
 ## Delete and Cleanup Flow
 

@@ -4,7 +4,6 @@ import asyncio
 import os
 import sys
 from pathlib import Path
-from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
@@ -14,13 +13,14 @@ from dynamic_agent_client import (
     AgentEvent,
     AgentInvocationEvent,
     AgentOperator,
-    DynamicAgentClient,
+    DynamicAgentTaskClient,
     SubagentOperator,
     ToolExecutionEvent,
     agent_tool,
     description,
 )
 from dynamic_agent_client.service_handler import ServiceHandler
+from tests.test_util.smoke_turns import SmokeTurns
 
 load_dotenv()
 
@@ -257,15 +257,14 @@ async def main():
 
     try:
         port = os.getenv("PORT", "7777")
-        await DynamicAgentClient.connect(server_addr=f"http://localhost:{port}")
+        await DynamicAgentTaskClient.connect(server_addr=f"http://localhost:{port}")
 
-        client = await DynamicAgentClient.create(
+        client = await DynamicAgentTaskClient.create(
             setting=(
                 "You are the coordinating main agent. Use SubagentOperator for this task. "
                 "Initialize a subagent before triggering it, wait for its report, and pass "
                 "the relevant IDs from the first subagent report into the second subagent task."
             ),
-            session_id=f"smoke-subagent-two-{uuid4().hex[:8]}",
         )
         def on_event(event: AgentEvent) -> None:
             if isinstance(event, AgentInvocationEvent):
@@ -273,14 +272,19 @@ async def main():
             elif isinstance(event, ToolExecutionEvent) and event.status == "started":
                 tool_calls.append((event.name, event.arguments))
 
-        registration = await client.add_operator(SubagentOperator([
+        subagent_operator = SubagentOperator([
             search_operator,
             stat_operator,
             reply_operator,
-        ]))
+        ])
+        registration = await client.add_operator(subagent_operator)
         print(f"subagent operator registered: {registration}")
 
-        response = await client.trigger(
+        client.on_event = on_event
+        turns = SmokeTurns(client)
+        post_message = "Thank you for sharing this post."
+        comment_message = "Please do not insult other people."
+        response = await turns.run(
             "Perform this workflow exactly:\n"
             "1. Initialize one subagent named analyst with SearchOperator and StatOperator. "
             "Its setting should make it a careful social-post analyst.\n"
@@ -291,11 +295,10 @@ async def main():
             "ratio, plus whether an inspected comment contains a direct insult and its comment_id.\n"
             "3. After analyst finishes, initialize a second subagent named responder with only "
             "ReplyOperator.\n"
-            "4. Trigger responder with the exact IDs from analyst's report. Require it to send "
-            "a thank-you reply to the highest-ratio post and a polite 'please do not do that' "
-            "reply to the aggressive comment.\n"
+            "4. Trigger responder with the exact IDs from analyst's report and both reply texts. "
+            f"Send '{post_message}' verbatim to the highest-ratio post and "
+            f"'{comment_message}' verbatim to the aggressive comment.\n"
             "5. Return a concise summary of both sent replies.",
-            on_event=on_event,
         )
         print(f"response: {response}")
 
@@ -326,10 +329,9 @@ async def main():
         post_reply = next(reply for reply in reply_operator.replies if reply["target_type"] == "post")
         comment_reply = next(reply for reply in reply_operator.replies if reply["target_type"] == "comment")
         assert post_reply["target_id"] == expected_post_id
-        assert "thank" in post_reply["message"].lower()
+        assert post_reply["message"] == post_message
         assert comment_reply["target_id"] == expected_comment_id
-        assert "please" in comment_reply["message"].lower()
-        assert "not" in comment_reply["message"].lower() or "don't" in comment_reply["message"].lower()
+        assert comment_reply["message"] == comment_message
 
         subagent_finishes = [
             event for event in agent_events
@@ -347,4 +349,6 @@ async def main():
 
 
 if __name__ == "__main__":
+    # Model replies can contain characters outside the Windows console code page.
+    sys.stdout.reconfigure(errors="backslashreplace")
     asyncio.run(main())

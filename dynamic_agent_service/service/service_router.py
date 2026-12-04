@@ -7,6 +7,8 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile, WebSocket
 from pydantic import BaseModel, Field
 
+from dynamic_agent_client.client_struct import TriggerResult
+
 from dynamic_agent_service.service.session_management import ChatAgentSession, SessionManager, TaskAgentSession
 from dynamic_agent_service.agent.agent_structs import AgentState
 from dynamic_agent_service.service.session_accessor import SessionAccessor
@@ -218,7 +220,7 @@ async def stop(body: StopRequest):
         "completion": completion.model_dump(exclude_none=True) if completion else None,
     }
 
-@router.post("/trigger")
+@router.post("/trigger", response_model=TriggerResult)
 async def trigger(body: TriggerRequest):
     """
     Trigger agent with text input. Response streams via WebSocket.
@@ -226,14 +228,15 @@ async def trigger(body: TriggerRequest):
     session = SessionManager.get(body.session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
-    if session.state is not AgentState.IDLE:
-        raise HTTPException(status_code=409, detail=f"Session is {session.state}")
-    trigger_id = body.trigger_id or uuid4().hex
-    session.start_trigger(body.text, trigger_id)
-    return {"status": "accepted", "trigger_id": trigger_id}
+    try:
+        return await session.submit_trigger(body.text, body.trigger_id or uuid4().hex)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
-@router.post("/trigger_media")
+@router.post("/trigger_media", response_model=TriggerResult)
 async def trigger_media(
     session_id: str = Form(...),
     text: str = Form(""),
@@ -253,6 +256,8 @@ async def trigger_media(
             stored_images = await session.cache_images(images)
         else:
             stored_images = await MediaStorage.save_uploads(images)
+        if session.state is not AgentState.IDLE:
+            raise HTTPException(status_code=409, detail=f"Session is {session.state}")
         session.start_trigger(text, accepted_trigger_id, images=stored_images)
     except ValueError as exc:
         await MediaStorage.delete(stored_images)
@@ -260,7 +265,7 @@ async def trigger_media(
     except BaseException:
         await MediaStorage.delete(stored_images)
         raise
-    return {"status": "accepted", "trigger_id": accepted_trigger_id}
+    return TriggerResult(success=True, trigger_id=accepted_trigger_id)
 
 
 @router.delete("/session/{session_id}")
